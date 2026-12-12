@@ -4,13 +4,14 @@ name: Discogs sales check
 on:
   schedule:
     - cron: "*/5 * * * *"
+    - cron: "37 * * * *"   # hourly deal check (skipped when the PC app already did it)
     - cron: "17 9 1 * *"   # monthly keep-alive (GitHub pauses schedules after 60 days with no commits)
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   check:
-    if: github.event.schedule != '17 9 1 * *'
+    if: github.event.schedule != '17 9 1 * *' && github.event.schedule != '37 * * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -19,6 +20,18 @@ jobs:
         with:
           node-version: 22
       - run: node check.mjs --source github
+        env:
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+  deals:
+    if: github.event.schedule == '37 * * * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node deals.mjs --source github
         env:
           DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
   keepalive:
