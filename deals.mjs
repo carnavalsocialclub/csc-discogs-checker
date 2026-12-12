@@ -1,4 +1,88 @@
-// ../home/claude/gf/functions/api/_alerts.js
+// functions/api/_webpush.js
+var VAPID = "push:vapid";
+var SUBS = "push:subs";
+var SUBJECT = "mailto:carnavalsocialclub@gmail.com";
+var enc = new TextEncoder();
+var b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+var unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+var cat = (...parts) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let i = 0;
+  for (const p of parts) {
+    out.set(p, i);
+    i += p.length;
+  }
+  return out;
+};
+async function vapidKeys(env) {
+  let v = await env.CSC_KV.get(VAPID, "json");
+  if (!v?.privateJwk) {
+    const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    v = { privateJwk: await crypto.subtle.exportKey("jwk", kp.privateKey), publicKey: b64u(await crypto.subtle.exportKey("raw", kp.publicKey)) };
+    await env.CSC_KV.put(VAPID, JSON.stringify(v));
+  }
+  return v;
+}
+async function listSubs(env) {
+  return await env.CSC_KV.get(SUBS, "json") || [];
+}
+async function vapidHeader(v, endpoint) {
+  const key = await crypto.subtle.importKey("jwk", v.privateJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const head = b64u(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const body = b64u(enc.encode(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1e3) + 12 * 3600, sub: SUBJECT })));
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(`${head}.${body}`));
+  return `vapid t=${head}.${body}.${b64u(sig)}, k=${v.publicKey}`;
+}
+async function hkdf(salt, ikm, info, bytes) {
+  const k = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, k, bytes * 8));
+}
+async function encryptPayload(sub, text) {
+  const uaPublic = unb64u(sub.keys.p256dh), authSecret = unb64u(sub.keys.auth);
+  const as = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", as.publicKey));
+  const uaKey = await crypto.subtle.importKey("raw", uaPublic, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaKey }, as.privateKey, 256));
+  const ikm = await hkdf(authSecret, ecdh, cat(enc.encode("WebPush: info\0"), uaPublic, asPublic), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, enc.encode("Content-Encoding: aes128gcm\0"), 16);
+  const nonce = await hkdf(salt, ikm, enc.encode("Content-Encoding: nonce\0"), 12);
+  const aes = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aes, cat(enc.encode(text), new Uint8Array([2]))));
+  const rs = new Uint8Array([0, 0, 16, 0]);
+  return cat(salt, rs, new Uint8Array([asPublic.length]), asPublic, cipher);
+}
+async function pushAll(env, { title, message, click }, fetchImpl = fetch) {
+  let subs;
+  try {
+    subs = await listSubs(env);
+  } catch {
+    return { sent: 0, error: "no access" };
+  }
+  if (!subs.length) return { sent: 0 };
+  const v = await vapidKeys(env);
+  const payload = JSON.stringify({ title: String(title || "Grail Finder").slice(0, 120), body: String(message || "").slice(0, 600), url: click || "/#notif" });
+  let sent = 0;
+  const gone = [];
+  await Promise.all(subs.map(async (s) => {
+    try {
+      const res = await fetchImpl(s.endpoint, { method: "POST", body: await encryptPayload(s, payload), headers: {
+        authorization: await vapidHeader(v, s.endpoint),
+        "content-encoding": "aes128gcm",
+        "content-type": "application/octet-stream",
+        ttl: "86400",
+        urgency: "high"
+      } });
+      if (res.ok) sent++;
+      else if (res.status === 404 || res.status === 410) gone.push(s.endpoint);
+    } catch {
+    }
+  }));
+  if (gone.length) await env.CSC_KV.put(SUBS, JSON.stringify(subs.filter((s) => !gone.includes(s.endpoint))));
+  return { sent, gone: gone.length };
+}
+
+// functions/api/_alerts.js
 var K = {
   config: "alerts:config",
   status: "alerts:status",
@@ -46,6 +130,19 @@ async function loadConfig(env) {
   const c = await env.CSC_KV.get(K.config, "json") || {};
   return { ...DEFAULT_CONFIG, ...c };
 }
+async function notify(env, topic, msg) {
+  let err = null;
+  try {
+    await ntfy(topic, msg);
+  } catch (e) {
+    err = e;
+  }
+  try {
+    if (env?.CSC_KV) await pushAll(env, msg);
+  } catch {
+  }
+  if (err) throw err;
+}
 async function ntfy(topic, { title, message, click, tags = [], priority = 3 }) {
   const res = await fetch("https://ntfy.sh/", {
     method: "POST",
@@ -55,13 +152,13 @@ async function ntfy(topic, { title, message, click, tags = [], priority = 3 }) {
   if (!res.ok) throw new Error(`ntfy error ${res.status}`);
 }
 
-// ../home/claude/gf/functions/api/dropscheck.js
+// functions/api/dropscheck.js
 async function cronKey(token) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(token || "") + "|csc-drops-cron"));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ../home/claude/gf/alerts-worker/worker.js
+// alerts-worker/worker.js
 var APP = "https://csc-grail-finder.pages.dev";
 var HOT_QUERY = {
   Reggaeton: { style: "Reggaeton" },
@@ -242,7 +339,7 @@ async function run(env, { fetchImpl = fetch, wait = sleep, source = "cloud" } = 
   const sellUS = (id) => `https://www.discogs.com/sell/release/${id}?ships_from=United+States&sort=price%2Casc`;
   for (const d of fresh.slice(0, 4)) {
     try {
-      await ntfy(config.topic, {
+      await notify(env, config.topic, {
         title: `${d.maybePoor ? "\u26A0\uFE0F " : ""}${d.kind === "watch" ? "\u2B50 Watchlist" : "\u{1F4B8} Deal"}${d.maybePoor ? " (check condition)" : ""}: ${d.title}`.slice(0, 120),
         message: `$${d.lowest.toFixed(2)} listed, ${d.rule}. ${d.forSale} for sale${d.list ? ` \xB7 ${d.list} hot list` : ""}. Shipping, seller country and rating aren't shown until you open it: a seller overseas can cost much more.`,
         click: sellUS(d.id),
@@ -258,7 +355,7 @@ async function run(env, { fetchImpl = fetch, wait = sleep, source = "cloud" } = 
   }
   if (fresh.length > 4) {
     try {
-      await ntfy(config.topic, { title: `\u{1F4B8} ${fresh.length - 4} more deals`, message: "Open \u2B50 Watchlist & alerts in Grail Finder to see them all.", click: APP + "/#watch", tags: ["moneybag"] });
+      await notify(env, config.topic, { title: `\u{1F4B8} ${fresh.length - 4} more deals`, message: "Open \u2B50 Watchlist & alerts in Grail Finder to see them all.", click: APP + "/#watch", tags: ["moneybag"] });
       status.sent++;
     } catch {
     }
@@ -279,7 +376,7 @@ async function run(env, { fetchImpl = fetch, wait = sleep, source = "cloud" } = 
   }
 }
 
-// ../home/claude/gf/dealsrc/deals-entry.mjs
+// dealsrc/deals-entry.mjs
 var APP2 = "https://csc-grail-finder.pages.dev";
 function remoteKV(key) {
   async function call(ops) {
