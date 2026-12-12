@@ -110,6 +110,7 @@ var DEFAULT_CONFIG = {
   // the phone's pricing settings (fees, postage, packaging, sleeves, profit), sent by the app
 };
 var PRICING_DEFAULTS = { feeDiscogs: 12.49, feeEbay: 13.6, postage: 5.13, packOrder: 2, sleevesRec: 0.4, minProfit: 5, shipCharge: null };
+var OVERSEAS_DEFAULTS = { EU: [22, 4], UK: [22, 4], JP: [25, 6], CA: [15, 3], OT: [28, 6] };
 function pricingMath(p) {
   const s = { ...PRICING_DEFAULTS, ...p || {} };
   const pct = (ch) => (ch === "Discogs" ? s.feeDiscogs : s.feeEbay) / 100;
@@ -123,7 +124,8 @@ function pricingMath(p) {
     shipIn: shipFor("Discogs"),
     // assumed shipping when buying: roughly what a US seller charges for one record
     payUpTo: (resale) => Math.max(0, Math.max(net(resale, "Discogs"), net(resale, "eBay")) - s.minProfit),
-    minProfit: s.minProfit
+    minProfit: s.minProfit,
+    overseas: { ...OVERSEAS_DEFAULTS, ...s.overseas || {} }
   };
 }
 async function loadConfig(env) {
@@ -273,7 +275,9 @@ async function run(env, { fetchImpl = fetch, wait = sleep, source = "cloud" } = 
     const good = prices?.["Good (G)"];
     const maybePoor = good ? lowest < good : lowest < g * 0.3;
     const off = 1 - total / g, payUp = pm.payUpTo(g);
-    return off * 100 >= config.pct && total <= payUp ? { lowest, total, guide: g, payUp, maybePoor, rule: (maybePoor ? `could be a Poor/Fair copy (under the ${good ? "$" + good.toFixed(2) + " Good-copy guide" : "third of the guide"}), check condition; ` : "") + `about $${total.toFixed(2)} with US shipping, ${Math.round(off * 100)}% under the ${SHORT[config.grade]} guide ($${g.toFixed(2)}); pay up to $${payUp.toFixed(2)} keeps your $${pm.minProfit} profit` } : null;
+    const euT = lowest + pm.overseas.EU[0], jpT = lowest + pm.overseas.JP[0];
+    const os = ` If it ships from overseas: about $${euT.toFixed(2)} from Europe/UK (${euT <= payUp ? "still worth it" : "not worth it"}), $${jpT.toFixed(2)} from Japan (${jpT <= payUp ? "still worth it" : "not worth it"}), for one record.`;
+    return off * 100 >= config.pct && total <= payUp ? { lowest, total, guide: g, payUp, maybePoor, os, rule: (maybePoor ? `could be a Poor/Fair copy (under the ${good ? "$" + good.toFixed(2) + " Good-copy guide" : "third of the guide"}), check condition; ` : "") + `about $${total.toFixed(2)} with US shipping, ${Math.round(off * 100)}% under the ${SHORT[config.grade]} guide ($${g.toFixed(2)}); pay up to $${payUp.toFixed(2)} keeps your $${pm.minProfit} profit` } : null;
   }
   try {
     const start = watch.length > MAX_WATCH_PER_RUN ? cursor.watch % watch.length : 0;
@@ -341,7 +345,7 @@ async function run(env, { fetchImpl = fetch, wait = sleep, source = "cloud" } = 
     try {
       await notify(env, config.topic, {
         title: `${d.maybePoor ? "\u26A0\uFE0F " : ""}${d.kind === "watch" ? "\u2B50 Watchlist" : "\u{1F4B8} Deal"}${d.maybePoor ? " (check condition)" : ""}: ${d.title}`.slice(0, 120),
-        message: `$${d.lowest.toFixed(2)} listed, ${d.rule}. ${d.forSale} for sale${d.list ? ` \xB7 ${d.list} hot list` : ""}. Shipping, seller country and rating aren't shown until you open it: a seller overseas can cost much more.`,
+        message: `$${d.lowest.toFixed(2)} listed, ${d.rule}. ${d.forSale} for sale${d.list ? ` \xB7 ${d.list} hot list` : ""}.${d.os || " Shipping, seller country and rating aren't shown until you open it."} Buying a few from the same seller spreads the shipping (\u{1F30D} Overseas lot finder).`,
         click: sellUS(d.id),
         tags: [d.kind === "watch" ? "star" : "moneybag"],
         priority: 4
