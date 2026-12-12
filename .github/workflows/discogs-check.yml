@@ -1,0 +1,35 @@
+name: Discogs sales check
+# Every 5 minutes: read Carnaval Social Club's newest Discogs orders and hand them to Grail Finder,
+# which ends the eBay listing for anything that sold. GitHub may run it a few minutes late when busy.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+    - cron: "17 9 1 * *"   # monthly keep-alive (GitHub pauses schedules after 60 days with no commits)
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    if: github.event.schedule != '17 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node check.mjs --source github
+        env:
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+  keepalive:
+    if: github.event.schedule == '17 9 1 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          date -u > keepalive.txt
+          git config user.name "csc-keepalive"
+          git config user.email "csc-keepalive@users.noreply.github.com"
+          git add keepalive.txt
+          git commit -m "Monthly keep-alive"
+          git push
